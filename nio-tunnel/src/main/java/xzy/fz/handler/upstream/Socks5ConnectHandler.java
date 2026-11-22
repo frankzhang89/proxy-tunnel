@@ -18,9 +18,14 @@ public class Socks5ConnectHandler extends AbstractUpstreamConnectHandler {
     }
 
     @Override protected Object successResponse(Channel upstream) {
-        InetSocketAddress bound = (InetSocketAddress) upstream.localAddress();
-        return new DefaultSocks5CommandResponse(Socks5CommandStatus.SUCCESS, Socks5AddressType.IPv4,
-                bound.getAddress().getHostAddress(), bound.getPort());
+        return boundResponse((InetSocketAddress) upstream.localAddress());
+    }
+
+    public static Socks5CommandResponse boundResponse(InetSocketAddress bound) {
+        byte[] address = bound.getAddress().getAddress();
+        Socks5AddressType type = address.length == 4 ? Socks5AddressType.IPv4 : Socks5AddressType.IPv6;
+        return new DefaultSocks5CommandResponse(Socks5CommandStatus.SUCCESS, type,
+                io.netty.util.NetUtil.bytesToIpAddress(address), bound.getPort());
     }
 
     @Override protected Object failureResponse(HttpResponseStatus status) {

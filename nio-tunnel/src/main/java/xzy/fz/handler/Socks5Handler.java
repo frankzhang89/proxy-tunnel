@@ -3,6 +3,9 @@ package xzy.fz.handler;
 import xzy.fz.monitor.Monitor;
 
 import io.netty.bootstrap.Bootstrap;
+import io.netty.handler.timeout.IdleState;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.channel.*;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
@@ -182,7 +185,7 @@ public class Socks5Handler extends ChannelInboundHandlerAdapter {
                     }
                 });
 
-        bootstrap.connect(targetHost, targetPort).addListener((ChannelFutureListener) future -> {
+        trackConnect(ctx, bootstrap.connect(targetHost, targetPort)).addListener((ChannelFutureListener) future -> {
             if (!future.isSuccess()) {
                         Monitor.failed(future.channel(), future.cause());
                 log.error("SOCKS4 direct connect to {}:{} failed: {}", targetHost, targetPort,
@@ -223,7 +226,7 @@ public class Socks5Handler extends ChannelInboundHandlerAdapter {
                     }
                 });
 
-        bootstrap.connect(config.upstreamHost(), config.upstreamPort())
+        trackConnect(ctx, bootstrap.connect(config.upstreamHost(), config.upstreamPort()))
                 .addListener((ChannelFutureListener) future -> {
                     if (!future.isSuccess()) {
                         Monitor.failed(future.channel(), future.cause());
@@ -252,6 +255,12 @@ public class Socks5Handler extends ChannelInboundHandlerAdapter {
         log.debug("SOCKS5 initial request from {}: methods={}",
                 ctx.channel().remoteAddress(), request.authMethods());
 
+        Socks5AuthMethod selected = config.requireClientAuth() ? Socks5AuthMethod.PASSWORD : Socks5AuthMethod.NO_AUTH;
+        if (!request.authMethods().contains(selected)) {
+            ctx.writeAndFlush(new DefaultSocks5InitialResponse(Socks5AuthMethod.UNACCEPTED))
+                    .addListener(ChannelFutureListener.CLOSE);
+            return;
+        }
         if (config.requireClientAuth()) {
             // Require username/password authentication (method 0x02)
             // Add decoder for password auth request
@@ -340,18 +349,8 @@ public class Socks5Handler extends ChannelInboundHandlerAdapter {
                         Monitor.attach(ch, flow);
                         ch.pipeline().addLast(new DirectTunnelHandler(
                                 ctx,
-                                () -> {
-                                    // Send SOCKS5 success using the local address as bound address
-                                    java.net.InetSocketAddress localAddr =
-                                            (java.net.InetSocketAddress) ch.localAddress();
-                                    String boundAddr = localAddr != null
-                                            ? localAddr.getAddress().getHostAddress() : "0.0.0.0";
-                                    int boundPort = localAddr != null ? localAddr.getPort() : 0;
-                                    ctx.writeAndFlush(new DefaultSocks5CommandResponse(
-                                            Socks5CommandStatus.SUCCESS,
-                                            Socks5AddressType.IPv4,
-                                            boundAddr, boundPort));
-                                },
+                                () -> ctx.writeAndFlush(Socks5ConnectHandler.boundResponse(
+                                        (java.net.InetSocketAddress) ch.localAddress())),
                                 () -> ctx.writeAndFlush(new DefaultSocks5CommandResponse(
                                         Socks5CommandStatus.FAILURE, Socks5AddressType.IPv4))
                                         .addListener(ChannelFutureListener.CLOSE),
@@ -364,7 +363,7 @@ public class Socks5Handler extends ChannelInboundHandlerAdapter {
                     }
                 });
 
-        bootstrap.connect(targetHost, targetPort).addListener((ChannelFutureListener) future -> {
+        trackConnect(ctx, bootstrap.connect(targetHost, targetPort)).addListener((ChannelFutureListener) future -> {
             if (!future.isSuccess()) {
                         Monitor.failed(future.channel(), future.cause());
                 log.error("SOCKS5 direct connect to {}:{} failed: {}", targetHost, targetPort,
@@ -407,7 +406,7 @@ public class Socks5Handler extends ChannelInboundHandlerAdapter {
                     }
                 });
 
-        bootstrap.connect(config.upstreamHost(), config.upstreamPort())
+        trackConnect(ctx, bootstrap.connect(config.upstreamHost(), config.upstreamPort()))
                 .addListener((ChannelFutureListener) future -> {
                     if (!future.isSuccess()) {
                         Monitor.failed(future.channel(), future.cause());
@@ -457,6 +456,27 @@ public class Socks5Handler extends ChannelInboundHandlerAdapter {
             return remoteAddress != null ? remoteAddress.toString() : "-";
         } catch (Exception e) {
             return "-";
+        }
+    }
+
+    private static ChannelFuture trackConnect(ChannelHandlerContext ctx, ChannelFuture connect) {
+        ctx.channel().closeFuture().addListener(closed -> connect.channel().close());
+        return connect;
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
+        if (event instanceof IdleStateEvent idle && idle.state() == IdleState.ALL_IDLE) {
+            ctx.close();
+        } else {
+            ctx.fireUserEventTriggered(event);
+        }
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        if (ctx.pipeline().get(IdleStateHandler.class) != null) {
+            ctx.pipeline().remove(IdleStateHandler.class);
         }
     }
 

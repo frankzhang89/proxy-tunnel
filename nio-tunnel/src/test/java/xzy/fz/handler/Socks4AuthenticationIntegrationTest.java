@@ -2,6 +2,10 @@ package xzy.fz.handler;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.*;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.buffer.Unpooled;
+import io.netty.handler.timeout.IdleStateHandler;
+import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
@@ -37,6 +41,97 @@ class Socks4AuthenticationIntegrationTest {
     static Stream<Request> allowedRequests() {
         return Stream.of(false, true).flatMap(socks4a -> Stream.of(false, true)
                 .map(direct -> new Request(socks4a, direct, "arbitrary")));
+    }
+
+    @ParameterizedTest @ValueSource(ints = {-1, 0, 2})
+    void expiresIdleHandshake(int method) {
+        Config config = new Config("localhost", 0, 0, method == 2, null, "localhost", 80,
+                false, null, 1000, 1024, false, "", "", null, "", null, null, false,
+                false, new NoProxyMatcher(""));
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            channel.freezeTime();
+            channel.pipeline().addLast(new IdleStateHandler(0, 0, 120),
+                    new SocksPortUnificationServerHandler(), new Socks5Handler(config, null, null));
+            channel.advanceTimeBy(90, TimeUnit.SECONDS);
+            if (method >= 0) {
+                channel.writeInbound(Unpooled.wrappedBuffer(new byte[]{5, 1, (byte) method}));
+                channel.advanceTimeBy(40, TimeUnit.SECONDS);
+                channel.runScheduledPendingTasks();
+                assertTrue(channel.isActive());
+            }
+            channel.advanceTimeBy(120, TimeUnit.SECONDS);
+            channel.runScheduledPendingTasks();
+            assertFalse(channel.isActive());
+        } finally { channel.finishAndReleaseAll(); }
+    }
+
+    @org.junit.jupiter.api.Test
+    void idleWhileAwaitingUpstreamClosesBothSockets() throws Exception {
+        try (Fixture f = new Fixture(false, false, false); Socket client = f.client()) {
+            client.getOutputStream().write(new byte[]{5, 1, 0});
+            assertArrayEquals(new byte[]{5, 0}, client.getInputStream().readNBytes(2));
+            client.getOutputStream().write(new byte[]{5, 1, 0, 1, 127, 0, 0, 1, 0, 80});
+            try (Socket peer = f.accept(false)) {
+                readHeaders(peer.getInputStream());
+                f.inbound.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+                assertEquals(-1, client.getInputStream().read());
+                assertEquals(-1, peer.getInputStream().read());
+            }
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void ipv6BoundAddressAndRelay(boolean direct) throws Exception {
+        InetAddress address = InetAddress.getByName("::1");
+        try (ServerSocket probe = new ServerSocket(0, 1, address)) {
+            // Check IPv6 availability before setting up the fixture.
+        } catch (SocketException unavailable) {
+            org.junit.jupiter.api.Assumptions.abort("IPv6 loopback unavailable");
+        }
+        try (Fixture f = new Fixture(false, direct, false, "::1"); Socket client = f.client()) {
+            client.getOutputStream().write(new byte[]{5, 1, 0});
+            assertArrayEquals(new byte[]{5, 0}, client.getInputStream().readNBytes(2));
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            out.write(new byte[]{5, 1, 0, 4});
+            out.write(address.getAddress());
+            out.writeShort(f.target.getLocalPort());
+            try (Socket peer = f.accept(direct)) {
+                if (!direct) {
+                    readHeaders(peer.getInputStream());
+                    send(peer, "HTTP/1.1 200 OK\r\n\r\n");
+                }
+                DataInputStream in = new DataInputStream(client.getInputStream());
+                assertArrayEquals(new byte[]{5, 0, 0, 4}, in.readNBytes(4));
+                assertArrayEquals(address.getAddress(), in.readNBytes(16));
+                assertEquals(peer.getPort(), in.readUnsignedShort());
+                f.inbound.eventLoop().submit(() -> {
+                    assertNull(f.inbound.pipeline().get(IdleStateHandler.class));
+                    f.inbound.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+                }).sync();
+                assertBidirectionalData(client, peer);
+            }
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void negotiatesOnlyOfferedMethods(boolean auth) throws Exception {
+        try (Fixture fixture = new Fixture(auth, true, false)) {
+            for (byte[] methods : new byte[][]{{0}, {2}, {0, 2}}) {
+                try (Socket client = fixture.client()) {
+                    client.getOutputStream().write(new byte[]{5, (byte) methods.length});
+                    client.getOutputStream().write(methods);
+                    byte required = (byte) (auth ? 2 : 0);
+                    boolean accepted = methods.length == 2 || methods[0] == required;
+                    assertArrayEquals(new byte[]{5, accepted ? required : (byte) 255},
+                            client.getInputStream().readNBytes(2));
+                    if (!accepted) {
+                        assertEquals(-1, client.getInputStream().read());
+                        fixture.assertNoConnections();
+                    }
+                }
+            }
+        }
     }
 
     @ParameterizedTest @MethodSource("rejectedRequests")
@@ -97,7 +192,9 @@ class Socks4AuthenticationIntegrationTest {
                 try (Socket peer = fixture.accept(true)) {
                     byte[] response = client.getInputStream().readNBytes(10);
                     assertEquals(10, response.length);
-                    assertEquals(0, response[1]);
+                    assertArrayEquals(new byte[]{5, 0, 0, 1, 127, 0, 0, 1},
+                            java.util.Arrays.copyOf(response, 8));
+                    assertEquals(peer.getPort(), ((response[8] & 255) << 8) | (response[9] & 255));
                     assertBidirectionalData(client, peer);
                 }
             }
@@ -169,25 +266,35 @@ class Socks4AuthenticationIntegrationTest {
     }
 
     private static final class Fixture implements AutoCloseable {
-        final ServerSocket target = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"));
-        final ServerSocket upstream = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"));
+        final ServerSocket target;
+        final ServerSocket upstream;
+        volatile Channel inbound;
         final EventLoopGroup group = new NioEventLoopGroup(1);
         final Channel proxy;
 
         Fixture(boolean auth, boolean direct, boolean http) throws Exception {
+            this(auth, direct, http, "127.0.0.1");
+        }
+
+        Fixture(boolean auth, boolean direct, boolean http, String address) throws Exception {
+            InetAddress loopback = InetAddress.getByName(address);
+            target = new ServerSocket(0, 10, loopback);
+            upstream = new ServerSocket(0, 10, loopback);
             Config config = new Config("127.0.0.1", 0, 0, auth,
                     auth ? ConfigLoader.basicHeader(USER, PASSWORD) : null,
-                    "127.0.0.1", upstream.getLocalPort(), false, null, 1000, 1048576,
+                    address, upstream.getLocalPort(), false, null, 1000, 1048576,
                     false, "/proxy.pac", "127.0.0.1", null, "test", null, null, false, false,
-                    new NoProxyMatcher(direct ? "127.0.0.1,localhost" : ""));
+                    new NoProxyMatcher(direct ? address + "," + loopback.getHostAddress() + ",localhost" : ""));
             proxy = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override protected void initChannel(SocketChannel ch) {
+                            inbound = ch;
                             if (http) {
                                 ch.pipeline().addLast(new HttpRequestDecoder());
                                 ch.pipeline().addLast(new HttpResponseEncoder());
                                 ch.pipeline().addLast("http-proxy-handler", new HttpProxyHandler(config, null, null));
                             } else {
+                                ch.pipeline().addLast("idle", new IdleStateHandler(0, 0, 120));
                                 ch.pipeline().addLast("socks-unification", new SocksPortUnificationServerHandler());
                                 ch.pipeline().addLast("socks5-handler", new Socks5Handler(config, null, null));
                             }

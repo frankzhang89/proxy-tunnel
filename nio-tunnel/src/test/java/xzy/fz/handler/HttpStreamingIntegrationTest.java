@@ -23,6 +23,43 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Real sockets exercise decoding, async connect, framing, and both routing paths. */
 class HttpStreamingIntegrationTest {
     @Test
+    void upstreamHostUsesUriAuthority() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            for (String authority : new String[]{"origin.example", "origin.example:80", "[::1]", "[::1]:8080"}) {
+                try (Socket client = f.client()) {
+                    send(client, "GET http://" + authority + "/ HTTP/1.1\r\nHost: wrong.example\r\n\r\n");
+                    try (Socket peer = f.backend.accept()) {
+                        assertTrue(headers(peer.getInputStream()).toLowerCase(Locale.ROOT)
+                                .contains("host: " + authority + "\r\n"));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void forwardsAuthorityAndRawQuery() throws Exception {
+        for (boolean direct : new boolean[]{true, false}) {
+            try (Fixture f = new Fixture(direct)) {
+                String authority = "127.0.0.1:" + f.backend.getLocalPort();
+                for (String suffix : new String[]{"?x=1", "?", "", "/p?a=%2F&a=2"}) {
+                    try (Socket client = f.client()) {
+                        String uri = "http://" + authority + suffix;
+                        send(client, "GET " + uri + " HTTP/1.1\r\nHost: wrong.example\r\n\r\n");
+                        try (Socket peer = f.backend.accept()) {
+                            String path = suffix.startsWith("/") ? suffix : "/" + suffix;
+                            String target = direct ? path : "http://" + authority + path;
+                            assertEquals("GET " + target + " HTTP/1.1", line(peer.getInputStream()));
+                            assertTrue(headers(peer.getInputStream()).toLowerCase(Locale.ROOT)
+                                    .contains("host: " + authority + "\r\n"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void sendsUploadChunkBeforeRequestCompletes() throws Exception {
         for (boolean direct : new boolean[]{false, true}) {
             CountDownLatch received = new CountDownLatch(1);
@@ -50,7 +87,10 @@ class HttpStreamingIntegrationTest {
         for (boolean direct : new boolean[]{false, true}) {
             try (Fixture f = new Fixture(direct); Socket client = f.client()) {
                 Future<?> server = f.serve(socket -> {
-                    assertTrue(headers(socket.getInputStream()).contains("Upgrade: websocket"));
+                    String handshake = headers(socket.getInputStream());
+                    assertTrue(handshake.contains("Upgrade: websocket"));
+                    assertTrue(handshake.toLowerCase(Locale.ROOT).contains(
+                            "host: 127.0.0.1:" + f.backend.getLocalPort() + "\r\n"));
                     byte[] response = ("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
                             + "Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
                             .getBytes(StandardCharsets.US_ASCII);
@@ -61,7 +101,7 @@ class HttpStreamingIntegrationTest {
                     assertArrayEquals(ping, socket.getInputStream().readNBytes(ping.length));
                 });
                 send(client, f.request("GET", "/socket", "Connection: Upgrade\r\nUpgrade: websocket\r\n"
-                        + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
+                        + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n").replace("Host: 127.0.0.1:", "Host: wrong.example:"));
                 assertTrue(headers(client.getInputStream()).startsWith("HTTP/1.1 101"));
                 assertArrayEquals(frame, client.getInputStream().readNBytes(frame.length));
                 client.getOutputStream().write(ping);

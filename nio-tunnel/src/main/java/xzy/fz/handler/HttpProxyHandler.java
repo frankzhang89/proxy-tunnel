@@ -427,38 +427,39 @@ public class HttpProxyHandler extends ChannelInboundHandlerAdapter {
         String clientAddress = extractClientAddress(ctx);
 
         // Try to extract the target host from the request URI for no-proxy check
-        String targetHost = extractHostFromAbsoluteUri(request.uri());
-        if (targetHost != null && config.noProxyMatcher().matches(targetHost)) {
+        URI target;
+        try {
+            target = new URI(request.uri());
+            if (target.getHost() == null) throw new IllegalArgumentException();
+        } catch (Exception invalid) {
+            sendError(ctx, HttpResponseStatus.BAD_REQUEST, "Invalid request URI");
+            return;
+        }
+        String targetHost = target.getHost();
+        // URI.getHost() already brackets IPv6 literals.
+        request.headers().set(HttpHeaderNames.HOST, target.getPort() < 0
+                ? targetHost : targetHost + ":" + target.getPort());
+        if (config.noProxyMatcher().matches(targetHost)) {
             log.info("{} {} DIRECT (no-proxy)", request.method(), request.uri());
-            handleHttpForwardDirect(ctx, request, startTime, clientAddress);
+            handleHttpForwardDirect(ctx, request, target, startTime, clientAddress);
         } else {
             log.info("{} {} via upstream {}:{}",
                     request.method(), request.uri(), config.upstreamHost(), config.upstreamPort());
-            handleHttpForwardViaUpstream(ctx, request, startTime, clientAddress);
+            handleHttpForwardViaUpstream(ctx, request, target, startTime, clientAddress);
         }
     }
 
     /**
      * Forwards a plain HTTP request directly to the target server (no upstream proxy).
      */
-    private void handleHttpForwardDirect(ChannelHandlerContext ctx, HttpRequest request,
+    private void handleHttpForwardDirect(ChannelHandlerContext ctx, HttpRequest request, URI uri,
                                           long startTime, String clientAddress) {
-        String host;
-        int port;
-        String relativeUri;
-        try {
-            URI uri = new URI(request.uri());
-            host = uri.getHost();
-            port = uri.getPort() == -1 ? 80 : uri.getPort();
-            String path = uri.getRawPath();
-            String query = uri.getRawQuery();
-            relativeUri = (path == null || path.isEmpty()) ? "/" :
-                    (query != null ? path + "?" + query : path);
-        } catch (Exception e) {
-            log.error("Failed to parse URI for direct forward: {}", request.uri());
-            sendError(ctx, HttpResponseStatus.BAD_REQUEST, "Invalid request URI");
-            return;
-        }
+        String host = uri.getHost();
+        int port = uri.getPort() == -1 ? 80 : uri.getPort();
+        String path = uri.getRawPath();
+        String originPath = path.isEmpty() ? "/" : path;
+        String query = uri.getRawQuery();
+        String requestTarget = query == null ? originPath : originPath + "?" + query;
 
         var flow = Monitor.begin(ctx, host, port, "http", true, config);
         Bootstrap bootstrap = new Bootstrap();
@@ -472,7 +473,7 @@ public class HttpProxyHandler extends ChannelInboundHandlerAdapter {
                         Monitor.attach(ch, flow);
                         ChannelPipeline p = ch.pipeline();
                         p.addLast(new HttpClientCodec());
-                        p.addLast(new DirectHttpForwardHandler(ctx, request, relativeUri,
+                        p.addLast(new DirectHttpForwardHandler(ctx, request, requestTarget,
                                 accessLog, startTime, clientAddress));
                     }
                 });
@@ -495,12 +496,9 @@ public class HttpProxyHandler extends ChannelInboundHandlerAdapter {
     /**
      * Forwards a plain HTTP request to the upstream proxy.
      */
-    private void handleHttpForwardViaUpstream(ChannelHandlerContext ctx, HttpRequest request,
+    private void handleHttpForwardViaUpstream(ChannelHandlerContext ctx, HttpRequest request, URI targetUri,
                                                long startTime, String clientAddress) {
         // Create bootstrap for upstream connection
-        URI targetUri;
-        try { targetUri = new URI(request.uri()); if (targetUri.getHost() == null) throw new IllegalArgumentException(); }
-        catch (Exception e) { sendError(ctx, HttpResponseStatus.BAD_REQUEST, "Invalid request URI"); return; }
         var flow = Monitor.begin(ctx, targetUri.getHost(), targetUri.getPort() < 0 ? 80 : targetUri.getPort(), "http", false, config);
         Bootstrap bootstrap = new Bootstrap();
         bootstrap.group(ctx.channel().eventLoop())
@@ -614,22 +612,6 @@ public class HttpProxyHandler extends ChannelInboundHandlerAdapter {
         ctx.close();
     }
 
-    /**
-     * Extracts the hostname from an absolute HTTP URI (e.g., {@code http://example.com:8080/path}).
-     * Returns null if parsing fails or the URI is not absolute.
-     */
-    private static String extractHostFromAbsoluteUri(String uri) {
-        try {
-            URI parsed = new URI(uri);
-            return parsed.getHost();
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    /**
-     * Safely removes a handler from the pipeline by type.
-     */
     private static void removeHandlerSafely(ChannelPipeline pipeline,
                                              Class<? extends ChannelHandler> handlerType) {
         try {

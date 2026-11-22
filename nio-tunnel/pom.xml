@@ -11,7 +11,7 @@
     <properties>
         <jdk.version>21</jdk.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <netty.version>4.2.5.Final</netty.version>
+        <netty.version>4.2.21.Final</netty.version>
         <junit.version>5.11.3</junit.version>
         <!-- Local packaging skips execution; use -DskipTests=false to run tests. -->
         <skipTests>true</skipTests>

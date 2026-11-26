@@ -7,6 +7,8 @@ import java.lang.reflect.Proxy;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import xzy.fz.config.*;
 
 class ProcessNameCacheTest {
@@ -62,15 +64,16 @@ class ProcessNameCacheTest {
         new ProcessNameCache(
             300, new Clock(), pid -> current.get(), h -> "name-" + reads.incrementAndGet())) {
       assertEquals("name-1", cache.resolve(42, null));
+      assertEquals("name-1", cache.resolve(42, ""));
       assertEquals("name-2", cache.resolve(43, null));
       current.set(identity(42));
-      assertEquals("name-3", cache.resolve(42, null));
+      assertEquals("name-3", cache.resolve(42, "  "));
       assertEquals(3, reads.get());
     }
   }
 
   @Test
-  void emptyAndFailedNamesAreNotCachedAndLinuxNamesArePreferred() {
+  void emptyAndFailedNamesAreRetried() {
     AtomicInteger reads = new AtomicInteger();
     ProcessHandle process = identity(1);
     try (var cache =
@@ -90,13 +93,52 @@ class ProcessNameCacheTest {
       assertEquals(0, cache.size());
       assertEquals("java", cache.resolve(1, null));
       assertEquals(3, reads.get());
-      assertEquals("curl", cache.resolve(2, "curl"));
-      assertEquals("curl", cache.resolve(2, "renamed"));
-      assertEquals(3, reads.get());
     }
-    try (var cache = new ProcessNameCache(300, new Clock(), pid -> null, h -> "wrong")) {
-      assertEquals("ss-name", cache.resolve(3, "ss-name"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {300, 0})
+  void snapshotNamesBypassReadersAndCache(int ttl) {
+    AtomicInteger identityReads = new AtomicInteger();
+    AtomicInteger nameReads = new AtomicInteger();
+    ProcessHandle process = identity(42);
+    try (var cache =
+        new ProcessNameCache(
+            ttl,
+            new Clock(),
+            pid -> {
+              identityReads.incrementAndGet();
+              return process;
+            },
+            h -> "name-" + nameReads.incrementAndGet())) {
+      assertEquals("curl", cache.resolve(42, "curl"));
+      assertEquals("renamed", cache.resolve(42, "renamed"));
+      assertEquals(0, identityReads.get());
+      assertEquals(0, nameReads.get());
       assertEquals(0, cache.size());
+    }
+  }
+
+  @Test
+  void snapshotNameTakesPrecedenceOverCachedFallback() {
+    AtomicInteger identityReads = new AtomicInteger();
+    AtomicInteger nameReads = new AtomicInteger();
+    ProcessHandle process = identity(42);
+    try (var cache =
+        new ProcessNameCache(
+            300,
+            new Clock(),
+            pid -> {
+              identityReads.incrementAndGet();
+              return process;
+            },
+            h -> "fallback-" + nameReads.incrementAndGet())) {
+      assertEquals("fallback-1", cache.resolve(42, null));
+      assertEquals("new", cache.resolve(42, "new"));
+      assertEquals(1, identityReads.get());
+      assertEquals(1, nameReads.get());
+      assertEquals("fallback-1", cache.resolve(42, null));
+      assertEquals(1, nameReads.get());
     }
   }
 
@@ -112,6 +154,7 @@ class ProcessNameCacheTest {
     assertEquals(0, cache.size());
     cache.close();
     assertNull(cache.resolve(1, null));
+    assertNull(cache.resolve(1, "curl"));
     var enabled = new ProcessNameCache(300, new Clock(), pid -> process, h -> "name");
     enabled.resolve(1, null);
     assertEquals(1, enabled.size());

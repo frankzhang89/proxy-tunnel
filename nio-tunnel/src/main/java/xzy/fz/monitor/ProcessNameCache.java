@@ -50,6 +50,7 @@ final class ProcessNameCache implements AutoCloseable {
 
   synchronized String resolve(long pid, String suppliedName) {
     if (closed) return null;
+    if (suppliedName != null && !suppliedName.isBlank()) return suppliedName;
     ProcessHandle identity;
     try {
       identity = identityReader.apply(pid);
@@ -59,16 +60,15 @@ final class ProcessNameCache implements AutoCloseable {
     Entry cached = enabled ? cache.getIfPresent(pid) : null;
     if (cached != null && identity != null && cached.identity.equals(identity)) return cached.name;
     cache.invalidate(pid);
-    String name = suppliedName;
-    if (name == null || name.isBlank()) {
-      try {
-        name = identity == null ? null : nameReader.apply(identity);
-      } catch (RuntimeException e) {
-        name = null;
-      }
+    if (identity == null) return null;
+    String name;
+    try {
+      name = nameReader.apply(identity);
+    } catch (RuntimeException e) {
+      return null;
     }
     if (name == null || name.isBlank()) return null;
-    if (enabled && identity != null) cache.put(pid, new Entry(identity, name));
+    if (enabled) cache.put(pid, new Entry(identity, name));
     return name;
   }
 

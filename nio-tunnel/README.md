@@ -242,7 +242,7 @@ from IP addresses or resolved on behalf of the upstream.
 | `ui.history.seconds` | `300` | Retain ended/failed transfers in memory |
 | `ui.history.max.entries` | `1000` | Maximum ended/failed records |
 | `ui.process.lookup.enabled` | `true` | Best-effort local process lookup |
-| `ui.process.name.cache.seconds` | `300` | Successful PID/name cache lifetime; 0 disables the cache |
+| `ui.process.name.cache.seconds` | `300` | Cache lifetime for successful PID-based name lookups (0 disables caching) |
 
 These settings follow the existing file/CLI precedence, e.g.
 `--ui.port=8391` or `--ui.enabled=false`. If the UI cannot bind, the proxy keeps
@@ -284,9 +284,12 @@ sample. Speeds use B/s and cumulative sizes use bytes.
 
 ### Process name caching and display units
 
-Process names are shared across connections using a bounded Guava cache (4096
-successful entries). Entries expire 300 seconds after writing by default; hits
-do not extend this deadline. The next lookup reloads an expired entry. Set
+On Linux, a matched connection uses the process name from the current `ss -p`
+snapshot when the name is nonblank. This skips both the process identity lookup
+and the name cache. When only the PID is available, the monitor shares successful
+name lookups across connections in a Guava cache of up to 4096 entries.
+Entries expire 300 seconds after writing by default. The next PID-based lookup
+reloads an expired entry. Set
 `--ui.process.name.cache.seconds=60` to change the lifetime, or `0` to disable
 name caching. Negative values are configuration errors. Missing names and lookup
 failures are not cached. Process identity is checked on every cache hit to avoid

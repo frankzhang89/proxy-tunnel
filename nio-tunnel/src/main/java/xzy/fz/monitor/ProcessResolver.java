@@ -11,9 +11,13 @@ import java.util.regex.*;
 
 /** Bounded, shared background lookup; never called by a proxy event loop. */
 final class ProcessResolver implements AutoCloseable {
+  private static final Pattern LINUX_PROCESS = Pattern.compile("\\(\"([^\"]*)\",pid=(\\d+),");
+
+  record SocketPair(Monitor.Endpoint local, Monitor.Endpoint remote) {}
+
   record Owner(Monitor.Endpoint local, Monitor.Endpoint remote, long pid, String name) {}
 
-  record Pending(Monitor.Client client, long deadline) {}
+  record Pending(Monitor.Client client, SocketPair key, long deadline) {}
 
   private final Queue<Pending> pending = new ConcurrentLinkedQueue<>();
   private final ScheduledExecutorService worker =
@@ -46,6 +50,7 @@ final class ProcessResolver implements AutoCloseable {
   }
 
   void submit(Monitor.Client c) {
+    SocketPair key;
     try {
       String address = normalize(c.source.host());
       if (!InetAddress.getByName(address).isLoopbackAddress()
@@ -55,6 +60,9 @@ final class ProcessResolver implements AutoCloseable {
                 null, null, "remote", "Process lookup is unavailable for remote clients");
         return;
       }
+      key =
+          new SocketPair(
+              new Monitor.Endpoint(address, c.source.port()), normalizeEndpoint(c.listener));
     } catch (Exception e) {
       unavailable(c, "Source address could not be identified");
       return;
@@ -63,7 +71,7 @@ final class ProcessResolver implements AutoCloseable {
       unavailable(c, "Process lookup queue is full");
       return;
     }
-    pending.add(new Pending(c, System.nanoTime() + TimeUnit.SECONDS.toNanos(2)));
+    pending.add(new Pending(c, key, System.nanoTime() + TimeUnit.SECONDS.toNanos(2)));
   }
 
   static void unavailable(Monitor.Client c, String reason) {
@@ -78,11 +86,12 @@ final class ProcessResolver implements AutoCloseable {
       else unavailable(p.client, "Connection has closed");
     }
     if (batch.isEmpty()) return;
+    Set<Integer> ports = listenerPorts(batch);
     List<Owner> owners;
     try {
       String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
       if (os.contains("win")) owners = Windows.read();
-      else if (os.contains("linux")) owners = linux();
+      else if (os.contains("linux")) owners = linux(ports);
       else
         throw new UnsupportedOperationException("Process lookup is not supported on this platform");
       status = "ready";
@@ -92,16 +101,14 @@ final class ProcessResolver implements AutoCloseable {
       for (Pending item : batch) unavailable(item.client, status);
       return;
     }
+    Map<SocketPair, List<Owner>> index = indexOwners(owners, ports);
     for (Pending item : batch) {
       Monitor.Client c = item.client;
       if (!c.channel.isActive()) {
         unavailable(c, "Connection has closed");
         continue;
       }
-      List<Owner> matches =
-          owners.stream()
-              .filter(o -> same(o.local, c.source) && same(o.remote, c.listener))
-              .toList();
+      List<Owner> matches = index.getOrDefault(item.key, List.of());
       if (matches.size() == 1) {
         Owner o = matches.getFirst();
         String name = names.resolve(o.pid, o.name);
@@ -118,12 +125,45 @@ final class ProcessResolver implements AutoCloseable {
     }
   }
 
+  static Set<Integer> listenerPorts(Collection<Pending> batch) {
+    Set<Integer> ports = new TreeSet<>();
+    for (Pending item : batch) {
+      int port = item.key.remote().port();
+      if (port < 1 || port > 65535) return Set.of();
+      ports.add(port);
+    }
+    return ports.size() <= 32 ? ports : Set.of();
+  }
+
+  static Map<SocketPair, List<Owner>> indexOwners(
+      List<Owner> owners, Set<Integer> listenerPorts) {
+    Map<SocketPair, List<Owner>> index = HashMap.newHashMap(Math.min(owners.size(), 64));
+    for (Owner owner : owners) {
+      if (!listenerPorts.isEmpty() && !listenerPorts.contains(owner.remote.port())) {
+        continue;
+      }
+      SocketPair key =
+          new SocketPair(normalizeEndpoint(owner.local), normalizeEndpoint(owner.remote));
+      index.computeIfAbsent(key, ignored -> new ArrayList<>(1)).add(owner);
+    }
+    return index;
+  }
+
+  static Monitor.Endpoint normalizeEndpoint(Monitor.Endpoint endpoint) {
+    return new Monitor.Endpoint(normalize(endpoint.host()), endpoint.port());
+  }
+
   static boolean same(Monitor.Endpoint a, Monitor.Endpoint b) {
     return a.port() == b.port() && normalize(a.host()).equals(normalize(b.host()));
   }
 
   static String normalize(String s) {
-    s = s.replace("[", "").replace("]", "").replaceAll("%0$", "");
+    if (s.indexOf('[') >= 0 || s.indexOf(']') >= 0) {
+      s = s.replace("[", "").replace("]", "");
+    }
+    if (s.endsWith("%0")) {
+      s = s.substring(0, s.length() - 2);
+    }
     try {
       return InetAddress.getByName(s).getHostAddress();
     } catch (Exception e) {
@@ -131,8 +171,26 @@ final class ProcessResolver implements AutoCloseable {
     }
   }
 
-  List<Owner> linux() throws Exception {
-    ProcessBuilder builder = new ProcessBuilder("ss", "-H", "-n", "-t", "-p");
+  static List<String> linuxCommand(Collection<Integer> listenerPorts) {
+    List<Integer> valid =
+        listenerPorts.stream()
+            .filter(port -> port != null && port >= 1 && port <= 65535)
+            .distinct()
+            .sorted()
+            .toList();
+    if (valid.isEmpty() || valid.size() > 32) {
+      return List.of("ss", "-H", "-n", "-t", "-p");
+    }
+    if (valid.size() == 1) {
+      return List.of("ss", "-H", "-n", "-t", "-p", "dport = :" + valid.getFirst());
+    }
+    StringJoiner filter = new StringJoiner(" or ", "( ", " )");
+    for (int port : valid) filter.add("dport = :" + port);
+    return List.of("ss", "-H", "-n", "-t", "-p", filter.toString());
+  }
+
+  List<Owner> linux(Set<Integer> listenerPorts) throws Exception {
+    ProcessBuilder builder = new ProcessBuilder(linuxCommand(listenerPorts));
     builder.environment().put("LC_ALL", "C");
     builder.redirectError(ProcessBuilder.Redirect.DISCARD);
     Process child = builder.start();
@@ -159,18 +217,18 @@ final class ProcessResolver implements AutoCloseable {
 
   static List<Owner> parseLinux(String output) {
     List<Owner> result = new ArrayList<>();
-    Pattern process = Pattern.compile("\\(\\\"([^\\\"]*)\\\",pid=(\\d+),");
     for (String line : output.split("\\R")) {
+      Matcher match = LINUX_PROCESS.matcher(line);
+      if (!match.find()) continue;
       String[] fields = line.trim().split("\\s+");
       if (fields.length < 5) continue;
       try {
         Monitor.Endpoint local = parseEndpoint(fields[3]), remote = parseEndpoint(fields[4]);
-        Matcher match = process.matcher(line);
         Set<Long> seen = new HashSet<>();
-        while (match.find()) {
+        do {
           long pid = Long.parseLong(match.group(2));
           if (seen.add(pid)) result.add(new Owner(local, remote, pid, match.group(1)));
-        }
+        } while (match.find());
       } catch (RuntimeException ignored) {
       }
     }
